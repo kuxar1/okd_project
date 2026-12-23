@@ -7,59 +7,138 @@
 
 # Виконання завдання
 ## Важлива інформація про рішення які були прийняті під час виконання завдання:
-1. В завданні використовується існуючий AWS акаунт без кредитів на ресурси, тому було прийнято рішення створювати не повноцінний кластер OKD, а лише control plane вузол в одній зоні доступності для економії;
-2. В завданні використовується уже наявне доменне ім'я `devopsing.dev`, що зареєстроване і хоститься в Claudflare, тому в завданні використовується делегування DNS, що дозволяє перенаправити запити `okd.devopsing.dev` з Claudflare в зону AWS Route 53;
-3. Виконання завдання складається з трьох частин:
+1. В завданні використовується існуючий AWS акаунт без кредитів на ресурси, тому було прийнято рішення створювати не повноцінний кластер OKD, а кластер з одного вузла, який виконує ролі control plane і воркера, в одній зоні доступності для економії;
+2. В завданні використовується уже наявне доменне ім'я `devopsing.dev`, що зареєстроване і хоститься в Cloudflare, тому в завданні використовується делегування DNS, що передає керування піддоменом `okd.devopsing.dev` з Cloudflare в зону AWS Route 53;
+3. Виконання завдання складається з п'яти частин:
+    - завантаження установщика і образу Fedora CoreOS;
     - створення базової інфраструктури за допомогою Terraform;
     - підготовка файлів конфігурації і TLS сертифікатів для кластера;
     - безпосереднє створення кластера;
+    - налаштування кластера: заміна самопідписних сертифікатів;
 4. За допомогою Terraform створюються наступні ресурси:
     - окремий користувач `okd-installer` зі своїми ключами доступу і правами адміністратора для створення кластера;
-    - S3 bucket в який завантажується локальний образ Fedora CoreOS і створює з нього AMI образ для розгортання кластеру. Це потрібно через те, що Fedora зберігає образи лише за останні 24 місяці, а версія релізу 4.12.0-0.okd-2023-04-16-041331 старіше;
-    - DNS запис `okd.devopsing.dev`, що використовується в кластер;
+    - S3 bucket для локального образу Fedora CoreOS і AMI, створений з цього образу для розгортання кластеру. Це потрібно через те, що Fedora зберігає готові AMI лише за останні 24 місяці, а версія релізу 4.12.0-0.okd-2023-04-16-041331 старіше;
+    - DNS зона `okd.devopsing.dev`, в якій створюються записи кластера;
 5. Terraform state зберігається в S3 bucket, що описаний і керується окремим проектом. 
 
 ## Схема проекту:
   
 ```mermaid
-flowchart LR
-  user(["Користувач"])
-  subgraph dns ["DNS"]
-    cf["Cloudflare: devopsing.dev"] -->|"NS okd"| r53["Route 53: okd.devopsing.dev"]
-  end
-  subgraph vpc ["VPC, одна зона доступності"]
-    nlb["NLB"] --> node["Вузол OKD: control plane + worker"]
-    clb["Classic LB"] --> node
-    node --> nat["NAT gateway"]
-  end
-  user --> dns
-  user -->|"api, порт 6443"| nlb
-  user -->|"консоль і застосунки, порт 443"| clb
-  nat --> quay["quay.io"]
+%%{init: {"flowchart": {"wrappingWidth": 400}}}%%
+flowchart TB
+  user(["Користувач: браузер, oc"])
+  cf["Cloudflare<br/>зона devopsing.dev"]
+  subgraph aws ["AWS акаунт"]
+    r53["Route 53<br/>зона okd.devopsing.dev"]
+    ami["AMI Fedora CoreOS"]
+    subgraph vpc ["VPC, зона eu-central-1a"]
+      subgraph public ["Публічна підмережа"]
+        nat["NAT gateway"]
+        nlb["Network LB"]
+        clb["Classic LB"]
+      end
+      subgraph private ["Приватна підмережа"]
+        nlbint["Внутрішній Network LB<br/>api-int, лише для вузла"]
+        subgraph node ["Вузол m6a.2xlarge"]
+          api["API server<br/>сертифікат Let's Encrypt"]
+          router["Роутер: консоль, застосунки<br/>сертифікат Let's Encrypt"]
+        end
+      end
+    end
+    s3["S3 bucket<br/>реєстр образів кластера"]
+  end
+  quay["quay.io<br/>образи компонентів OKD"]
+
+  user -.->|"DNS запити"| cf -.->|"4 записи NS"| r53
+  nlbint --> api
+  user -->|"api.dev, порт 6443"| nlb --> api
+  user -->|"*.apps.dev, порт 443"| clb --> router
+  ami -.->|"образ диска вузла"| node
+  node --> nat -->|"вихід в інтернет"| quay
+  node -->|"S3 endpoint"| s3
+
+  classDef area fill:none,stroke:#8b949e
+  classDef manual stroke:#d9822b,stroke-width:3px
+  classDef terraform stroke:#8250df,stroke-width:3px
+  classDef installer stroke:#2f81f7,stroke-width:3px
+  classDef okd stroke:#2da44e,stroke-width:3px
+  class aws,vpc,public,private area
+  class cf manual
+  class r53,ami terraform
+  class nlb,nlbint,nat installer
+  class clb,s3,router,api okd
+  style node fill:none,stroke:#2f81f7,stroke-width:3px
 ```
+
+Колір рамки показує, хто створює ресурс: 🟧 вручну, 🟪 Terraform, 🟦 установщик `openshift-install`, 🟩 сам кластер.
+
+Імена на схемі скорочені: `api.dev` це `api.dev.okd.devopsing.dev`, а `*.apps.dev` це `*.apps.dev.okd.devopsing.dev`. Балансувальники передають трафік без розшифрування, TLS з'єднання завершується на вузлі, тому сертифікат Let's Encrypt встановлюється в сам кластер.
+
 ## Структура локальних файлів проекту
 ```
-├── README.md
-├── bin
-│   ├── oc
-│   └── openshift-install
-├── build
-│   ├── fcos.vmdk
-├── install-config-template.yaml
-├── manifests
-│   └── certificates.yaml
-└── terraform
-    ├── ami.tf
-    ├── backend.tf
-    ├── dns.tf
-    ├── installer_user.tf
-    ├── outputs.tf
-    ├── providers.tf
-    ├── variables.tf
-    └── versions.tf
+├── README.md                     # Опис виконання завдання
+├── bin                           # Утиліти, в репозиторій не входять
+│   ├── oc                        # Клієнт для роботи з кластером через командний рядок
+│   └── openshift-install         # Файл установщика версії 4.12.0-0.okd-2023-04-16-041331
+├── build                         # Завантажені файли, в репозиторій не входять
+│   └── fcos.vmdk                 # Образ Fedora CoreOS, з якого Terraform створює AMI
+├── install-config-template.yaml  # Шаблон файлу конфігурації для установщика
+├── manifests                     # Маніфести для налаштування кластера
+│   └── certificates.yaml         # Заміна самопідписних сертифікатів консолі і API
+└── terraform                     # Базова інфраструктура в AWS
+    ├── ami.tf                    # Імпорт образу Fedora CoreOS через S3 і створення AMI
+    ├── backend.tf                # Зберігання Terraform state в S3 bucket
+    ├── dns.tf                    # Зона okd.devopsing.dev в Route 53
+    ├── installer_user.tf         # Користувач okd-installer, його права і ключ доступу
+    ├── outputs.tf                # NS сервери зони і значення для установщика: домен, регіон, AMI, ключ
+    ├── providers.tf              # Налаштування провайдера AWS: регіон і теги
+    ├── variables.tf              # Змінні: регіон AWS і домен
+    └── versions.tf               # Версії Terraform і провайдера AWS
 ```
 ## Етапи створення кластеру
-### 1. Створення ресурсів описаних в Terraform
+### 1. Завантаження установщика і образу Fedora CoreOS, створення SSH ключа
+**Завантажуємо установщик і клієнт `oc` потрібної версії:**
+```bash
+export RELEASE=4.12.0-0.okd-2023-04-16-041331
+```
+```bash
+mkdir -p bin build
+```
+```bash
+curl -fL --remote-name-all --output-dir build "https://github.com/okd-project/okd/releases/download/$RELEASE/{sha256sum.txt,openshift-install-linux-$RELEASE.tar.gz,openshift-client-linux-$RELEASE.tar.gz}"
+```
+**Розпаковуємо в папку `bin`:**
+```bash
+tar -xzf "build/openshift-install-linux-$RELEASE.tar.gz" -C bin openshift-install
+```
+```bash
+tar -xzf "build/openshift-client-linux-$RELEASE.tar.gz" -C bin oc
+```
+**Дізнаємося в установщика, який образ Fedora CoreOS йому потрібен:**
+```bash
+bin/openshift-install coreos print-stream-json | jq '.architectures.x86_64.artifacts.aws.formats["vmdk.xz"].disk'
+```
+**Результат:**
+```json
+{
+  "location": "https://builds.coreos.fedoraproject.org/prod/streams/stable/builds/37.20221127.3.0/x86_64/fedora-coreos-37.20221127.3.0-aws.x86_64.vmdk.xz",
+  "signature": "https://builds.coreos.fedoraproject.org/prod/streams/stable/builds/37.20221127.3.0/x86_64/fedora-coreos-37.20221127.3.0-aws.x86_64.vmdk.xz.sig",
+  "sha256": "50a6421ed0d9a6f9fcb81b07591628c9eba27b941c02e70d05b3c2f20438d745",
+  "uncompressed-sha256": "ce2a80ae7ab6d935a4cb329df522429e04922119fb47f7c2edbcb2b2f6634711"
+}
+```
+**Завантажуємо образ за адресою з поля `location` і розпаковуємо:**
+```bash
+curl -fL -o build/fcos.vmdk.xz https://builds.coreos.fedoraproject.org/prod/streams/stable/builds/37.20221127.3.0/x86_64/fedora-coreos-37.20221127.3.0-aws.x86_64.vmdk.xz
+```
+```bash
+xz -d build/fcos.vmdk.xz
+```
+**Створюємо SSH ключ для входу на вузол:**
+```bash
+ssh-keygen -t ecdsa -f ~/.ssh/okd
+```
+### 2. Створення ресурсів описаних в Terraform
 **Виконуємо init, plan, apply:**
 ```bash
 terraform -chdir=terraform init
@@ -75,10 +154,10 @@ terraform -chdir=terraform apply
 | Файл                | Ресурси                                       | Ціль                                            |
 | ------------------- | --------------------------------------------- | ----------------------------------------------- |
 | `dns.tf`            | зона Route 53 `okd.devopsing.dev`             | установщик і сам кластер створюють в ній записи |
-| `ami.tf`            | S3 bucker, роль `okd-vmimport`, снапшот, AMI  | шлях образу: файл → S3 → снапшот → AMI          |
+| `ami.tf`            | S3 bucket, роль `okd-vmimport`, снапшот, AMI  | шлях образу: файл → S3 → снапшот → AMI          |
 | `installer_user.tf` | користувач `okd-installer`, його права і ключ | від його імені працює установщик                |
 
-**Отримуємо список NS серверів зони в Rouse 53 і добавляємо в Cloudflare DNS для домена `devopsing.dev` ім'я `okd` з чотирма записами типу `NS`:**
+**Отримуємо список NS серверів зони в Route 53 і добавляємо в Cloudflare DNS для домена `devopsing.dev` ім'я `okd` з чотирма записами типу `NS`:**
 ```bash
 terraform -chdir=terraform output cloudflare_ns_records
 ```
@@ -102,7 +181,7 @@ ns-1689.awsdns-19.co.uk.
 ns-324.awsdns-40.com.
 ns-880.awsdns-46.net.
 ```
-### 2. Генерація TLS сертифікатів і підготовка файлу конфігурації для установщика
+### 3. Генерація TLS сертифікатів і підготовка файлу конфігурації для установщика
 **Імпортуємо змінні середовища, які будут використовуватися в подальших командах:**
 ```bash
 export PATH="$PWD/bin:$PATH"
@@ -213,10 +292,10 @@ sshKey: ${SSH_KEY}
 | `amiID`                                           | власний AMI завантажений за допомогою Terraform                                                  |
 | `metadataService: Required`                       | тільки IMDSv2: підробним запитом (SSRF) не прочитати ключі вузла                                 |
 | `capabilities`                                    | немає OperatorHub, samples, Insights і bare metal. Включити їх можна пізніше, виключити не можна |
-| `pullSecret`                                      | OKD не потрібний аккаунт Red Hat, але поле обов'язкове                                           |
+| `pullSecret`                                      | OKD не потрібний акаунт Red Hat, але поле обов'язкове                                            |
 | `sshKey`                                          | вхід на вузли по SSH                                                                             |
 
-Генеруємо файл конфігурації за допомогою `envsubst` і провіряємо результат:
+Генеруємо файл конфігурації за допомогою `envsubst` і перевіряємо результат:
 ```bash
 mkdir -p cluster
 ```
@@ -282,7 +361,7 @@ INFO Consuming Install Config from target directory
 WARNING Making control-plane schedulable by setting MastersSchedulable to true for Scheduler cluster settings
 INFO Manifests created in: cluster/manifests and cluster/openshift
 ```
-**Генеруємо ignition - програма першого завантаження Fedora CoreOS:**
+**Генеруємо файли для Ignition, програми першого завантаження Fedora CoreOS:**
 ```bash
 openshift-install create ignition-configs --dir cluster
 ```
@@ -294,6 +373,8 @@ INFO Consuming OpenShift Install (Manifests) from target directory
 INFO Consuming Master Machines from target directory
 INFO Ignition-Configs created in: cluster and cluster/auth
 ```
+Сертифікати в цих файлах діють 24 години, тому створення кластера краще починати одразу.
+
 ## Створення OKD кластера
 **Створюємо кластер:**
 ```bash
@@ -331,8 +412,8 @@ oc get clusterversion
 ```
 **Результат:**
 ```
-NAME      VERSION                          AVAILABLE   PROGRESSING   SINCE   STATUS
-version   4.12.0-0.okd-2023-04-16-041331   True        False         3m56s   Cluster version is 4.12.0-0.okd-2023-04-16-041331
+NAME      VERSION                          AVAILABLE   PROGRESSING   SINCE   STATUS
+version   4.12.0-0.okd-2023-04-16-041331   True        False         3m56s   Cluster version is 4.12.0-0.okd-2023-04-16-041331
 ```
 **Перевіряємо, що вузол готовий і має ролі control plane і воркера:**
 ```bash
@@ -340,8 +421,8 @@ oc get nodes
 ```
 **Результат:**
 ```
-NAME                                           STATUS   ROLES                         AGE   VERSION
-ip-10-0-254-94.eu-central-1.compute.internal   Ready    control-plane,master,worker   27m   v1.25.8+27e744f
+NAME                                           STATUS   ROLES                         AGE   VERSION
+ip-10-0-254-94.eu-central-1.compute.internal   Ready    control-plane,master,worker   27m   v1.25.8+27e744f
 ```
 **Перевіряємо оператори, для кожного має бути `AVAILABLE=True`, `PROGRESSING=False`, `DEGRADED=False`:**
 ```bash
@@ -349,36 +430,36 @@ oc get clusteroperators
 ```
 **Результат:**
 ```
-NAME                                       VERSION                          AVAILABLE   PROGRESSING   DEGRADED   SINCE   MESSAGE
-authentication                             4.12.0-0.okd-2023-04-16-041331   True        False         False      9m14s
-cloud-controller-manager                   4.12.0-0.okd-2023-04-16-041331   True        False         False      26m
-cloud-credential                           4.12.0-0.okd-2023-04-16-041331   True        False         False      26m
-cluster-autoscaler                         4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
-config-operator                            4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
-console                                    4.12.0-0.okd-2023-04-16-041331   True        False         False      10m
-control-plane-machine-set                  4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
-csi-snapshot-controller                    4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
-dns                                        4.12.0-0.okd-2023-04-16-041331   True        False         False      23m
-etcd                                       4.12.0-0.okd-2023-04-16-041331   True        False         False      20m
-image-registry                             4.12.0-0.okd-2023-04-16-041331   True        False         False      12m
-ingress                                    4.12.0-0.okd-2023-04-16-041331   True        False         False      16m
-kube-apiserver                             4.12.0-0.okd-2023-04-16-041331   True        False         False      17m
-kube-controller-manager                    4.12.0-0.okd-2023-04-16-041331   True        False         False      18m
-kube-scheduler                             4.12.0-0.okd-2023-04-16-041331   True        False         False      17m
-kube-storage-version-migrator              4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
-machine-api                                4.12.0-0.okd-2023-04-16-041331   True        False         False      20m
-machine-approver                           4.12.0-0.okd-2023-04-16-041331   True        False         False      23m
-machine-config                             4.12.0-0.okd-2023-04-16-041331   True        False         False      23m
-monitoring                                 4.12.0-0.okd-2023-04-16-041331   True        False         False      7m55s
-network                                    4.12.0-0.okd-2023-04-16-041331   True        False         False      26m
-node-tuning                                4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
-openshift-apiserver                        4.12.0-0.okd-2023-04-16-041331   True        False         False      12m
-openshift-controller-manager               4.12.0-0.okd-2023-04-16-041331   True        False         False      18m
-operator-lifecycle-manager                 4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
-operator-lifecycle-manager-catalog         4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
-operator-lifecycle-manager-packageserver   4.12.0-0.okd-2023-04-16-041331   True        False         False      16m
-service-ca                                 4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
-storage                                    4.12.0-0.okd-2023-04-16-041331   True        False         False      23m
+NAME                                       VERSION                          AVAILABLE   PROGRESSING   DEGRADED   SINCE   MESSAGE
+authentication                             4.12.0-0.okd-2023-04-16-041331   True        False         False      9m14s
+cloud-controller-manager                   4.12.0-0.okd-2023-04-16-041331   True        False         False      26m
+cloud-credential                           4.12.0-0.okd-2023-04-16-041331   True        False         False      26m
+cluster-autoscaler                         4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
+config-operator                            4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
+console                                    4.12.0-0.okd-2023-04-16-041331   True        False         False      10m
+control-plane-machine-set                  4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
+csi-snapshot-controller                    4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
+dns                                        4.12.0-0.okd-2023-04-16-041331   True        False         False      23m
+etcd                                       4.12.0-0.okd-2023-04-16-041331   True        False         False      20m
+image-registry                             4.12.0-0.okd-2023-04-16-041331   True        False         False      12m
+ingress                                    4.12.0-0.okd-2023-04-16-041331   True        False         False      16m
+kube-apiserver                             4.12.0-0.okd-2023-04-16-041331   True        False         False      17m
+kube-controller-manager                    4.12.0-0.okd-2023-04-16-041331   True        False         False      18m
+kube-scheduler                             4.12.0-0.okd-2023-04-16-041331   True        False         False      17m
+kube-storage-version-migrator              4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
+machine-api                                4.12.0-0.okd-2023-04-16-041331   True        False         False      20m
+machine-approver                           4.12.0-0.okd-2023-04-16-041331   True        False         False      23m
+machine-config                             4.12.0-0.okd-2023-04-16-041331   True        False         False      23m
+monitoring                                 4.12.0-0.okd-2023-04-16-041331   True        False         False      7m55s
+network                                    4.12.0-0.okd-2023-04-16-041331   True        False         False      26m
+node-tuning                                4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
+openshift-apiserver                        4.12.0-0.okd-2023-04-16-041331   True        False         False      12m
+openshift-controller-manager               4.12.0-0.okd-2023-04-16-041331   True        False         False      18m
+operator-lifecycle-manager                 4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
+operator-lifecycle-manager-catalog         4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
+operator-lifecycle-manager-packageserver   4.12.0-0.okd-2023-04-16-041331   True        False         False      16m
+service-ca                                 4.12.0-0.okd-2023-04-16-041331   True        False         False      24m
+storage                                    4.12.0-0.okd-2023-04-16-041331   True        False         False      23m
 ```
 ### 2. Заміна самопідписних сертифікатів
 **Перевіряємо, хто видав поточні сертифікати консолі і API:**
@@ -389,7 +470,7 @@ openssl s_client -connect "console-openshift-console.apps.$CLUSTER_DOMAIN:443" <
 issuer=CN = ingress-operator@1798038860
 notAfter=Dec 22 15:14:21 2028 GMT
 X509v3 Subject Alternative Name:
-    DNS:*.apps.dev.okd.devopsing.dev
+    DNS:*.apps.dev.okd.devopsing.dev
 ```
 ```bash
 openssl s_client -connect "api.$CLUSTER_DOMAIN:6443" </dev/null 2>/dev/null | openssl x509 -noout -issuer -enddate -ext subjectAltName
@@ -398,7 +479,7 @@ openssl s_client -connect "api.$CLUSTER_DOMAIN:6443" </dev/null 2>/dev/null | op
 issuer=OU = openshift, CN = kube-apiserver-lb-signer
 notAfter=Jan 22 15:13:15 2027 GMT
 X509v3 Subject Alternative Name:
-    DNS:api.dev.okd.devopsing.dev
+    DNS:api.dev.okd.devopsing.dev
 ```
 Обидва сертифікати видані внутрішніми CA кластера, яким браузер не довіряє. Пропустити попередження і відкрити консоль не вийде: домени `.dev` входять в список HSTS preload.
   
@@ -414,29 +495,29 @@ oc create secret tls letsencrypt -n openshift-config --cert="certs/live/$CLUSTER
 apiVersion: operator.openshift.io/v1
 kind: IngressController
 metadata:
-  name: default
-  namespace: openshift-ingress-operator
+  name: default
+  namespace: openshift-ingress-operator
 spec:
-  defaultCertificate:
-    name: letsencrypt
+  defaultCertificate:
+    name: letsencrypt
 ---
 apiVersion: config.openshift.io/v1
 kind: APIServer
 metadata:
-  name: cluster
+  name: cluster
 spec:
-  servingCerts:
-    namedCertificates:
-    - names: ["api.${CLUSTER_DOMAIN}"]
-      servingCertificate:
-        name: letsencrypt
+  servingCerts:
+    namedCertificates:
+    - names: ["api.${CLUSTER_DOMAIN}"]
+      servingCertificate:
+        name: letsencrypt
 ```
   
-| Поле                 | Чому                                                                                                                          |
+| Поле                 | Чому                                                                                                                          |
 | -------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `defaultCertificate` | сертифікат для консолі, сторінки входу і всіх інших адрес `*.apps`                                                            |
-| `namedCertificates`  | сертифікат для API, вибирається за ім'ям, до якого звертається клієнт                                                         |
-| `names`              | тільки публічне ім'я `api`. Внутрішнє `api-int` не змінюємо: через нього працює сам вузол, а він довіряє лише внутрішньому CA |
+| `defaultCertificate` | сертифікат для консолі, сторінки входу і всіх інших адрес `*.apps`                                                            |
+| `namedCertificates`  | сертифікат для API, вибирається за ім'ям, до якого звертається клієнт                                                         |
+| `names`              | тільки публічне ім'я `api`. Внутрішнє `api-int` не змінюємо: через нього працює сам вузол, а він довіряє лише внутрішньому CA |
   
 **Підставляємо домен за допомогою `envsubst` і застосовуємо:**
 ```bash
@@ -456,7 +537,7 @@ openssl s_client -connect "console-openshift-console.apps.$CLUSTER_DOMAIN:443" <
 issuer=C = US, O = Let's Encrypt, CN = YE1
 notAfter=Mar 23 10:14:10 2027 GMT
 X509v3 Subject Alternative Name:
-    DNS:*.apps.dev.okd.devopsing.dev, DNS:api.dev.okd.devopsing.dev
+    DNS:*.apps.dev.okd.devopsing.dev, DNS:api.dev.okd.devopsing.dev
 ```
 **Перевіряємо сертифікат API, результат має бути таким самим:**
 ```bash
