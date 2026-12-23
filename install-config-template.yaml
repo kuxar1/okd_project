@@ -1,0 +1,40 @@
+# Template: okd.sh fills in the ${...} values and writes the result to cluster/.
+# Anything not listed here is the installer's default (120 GB gp3 disk, OVN network).
+apiVersion: v1
+baseDomain: ${BASE_DOMAIN}
+metadata:
+  name: ${CLUSTER_NAME}
+
+# One node is the control plane and the worker at the same time.
+# 8 vCPU / 16 GB is the documented minimum for a single node.
+controlPlane:
+  name: master
+  replicas: 1
+  platform:
+    aws:
+      type: m6a.2xlarge
+      zones: ["${REGION}a"]
+      metadataService:
+        authentication: Required # IMDSv2 only: a forged request (SSRF) cannot read the node's AWS keys
+compute:
+- name: worker
+  replicas: 0
+  platform:
+    aws:
+      zones: ["${REGION}a"] # without it the installer pays for a NAT gateway in every zone
+
+platform:
+  aws:
+    region: ${REGION}
+    amiID: ${AMI_ID} # our own copy, see terraform/ami.tf
+
+# OperatorHub, samples, bare metal and Insights are left out: the operator catalogs
+# alone load the CPU noticeably in this release (okd-project/okd issue 1567).
+# A capability can be enabled later, but not disabled again.
+capabilities:
+  baselineCapabilitySet: None
+  additionalEnabledCapabilities: [Console, Storage, CSISnapshot]
+
+# OKD needs no Red Hat account, but the field cannot be empty.
+pullSecret: '{"auths":{"fake":{"auth":"aWQ6cGFzcwo="}}}'
+sshKey: ${SSH_KEY}

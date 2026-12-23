@@ -1,0 +1,11 @@
+# Downloads
+/bin/
+/build/
+/manifests/access.yaml
+okd.sh
+# Secrets and state: AWS keys, kubeconfig, passwords, private keys
+/certs/
+/cluster/
+*.tfstate*
+*.tfvars
+.terraform/
